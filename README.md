@@ -35,11 +35,12 @@ This repository includes everything needed to build, print, test, tune, and prac
 - **4× Oversampled Direct-Port Rise-Time Acquisition:** Reads the TCRT-10RC array via cached AVR port registers (`portInputRegister`) with 4× oversampling — boosting contrast resolution on glossy printed PVC/flex tracks with zero external libraries.
 - **Per-Sensor Auto-Calibration (5 s):** Sweeps and normalizes every individual channel independently to `0–1000`, compensating for phototransistor sensitivity differences and lower-contrast printed ink.
 - **Deterministic 333 Hz PID Loop:** Fixed `3000 µs` loop period keeps the derivative term (`Kd`) smooth and jitter-free.
-- **Competition Obstacle State Machine:**
-  - **90° & Acute (35°–45°) V-Turns:** Outer-edge `cornerMemory` locking (immune to center PID wobble) + 2-phase committed pivot + `35 ms` TB6612FNG active short-brake.
-  - **Oval Loop Exit (Left-Hand Rule):** Steps forward to confirm Left-T vs `+` cross, leaves the continuing oval edge cleanly, and locks onto the exit branch.
-  - **Dashed / Broken Lines:** Coasts straight (`GAP_SPEED`) across white gaps whenever no corner edge was seen beforehand.
-  - **`+` Cross Intersections & Diamond Y-Splits:** Drives straight across `+` crosses; detects center-white Y-splits and biases smoothly onto the left leg.
+- **Competition Obstacle State Machine (Ibn Ahmad Al-Biruni Science Fest / Robodemy Track):**
+  - **Staggered / Offset Dashed Lines:** Coasts straight (`GAP_SPEED`) across gaps and automatically resets `cornerMemory` once cleanly centered (`CENTER_CLEAR_MS = 55 ms`), while requiring `center` black for 90° triggers so offset 3 cm dashes never falsely spin.
+  - **Dead-End Stems & Oval Whiskers:** If a white gap exceeds `GAP_STRAIGHT_MS` (`250 ms`), automatically reverses onto the dead-end stub (`handleDeadEndRecovery`) and executes a crisp 180° U-turn back to the main track.
+  - **90° & Acute (35°–60°) V-Turns & Diodes (`|>|`):** Outer-edge `cornerMemory` locking (`180 ms` lock) + 2-phase committed pivot + `35 ms` TB6612FNG active short-brake.
+  - **Flared Oval & 4-Petal Flower:** Y-split priority-side masking (`PRIORITY_DIR = -1` Left-Hand Rule, 1-line switchable to `+1` Right-Hand Rule), straight `X`-center crossing, and Left-T oval exit.
+  - **Double Figure-8 & Teardrop Loops:** Skew-tolerant `+` cross verification checks the outer 3 opposite sensors during the `85 ms` step so curved crossings never trigger false turns.
   - **Checkpoint-Friendly Non-Locking Stop:** Stops motors only when 9–10 sensors stay continuously black for `>= 280 ms` (Finish Box or lifted in air) and **automatically resumes** when placed back on any checkpoint line — no reset or recalibration required!
 
 ---

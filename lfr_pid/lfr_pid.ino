@@ -1,16 +1,22 @@
 // ============================================================
 // 10-Sensor Competition PID Line Follower Robot (LFR)
+// Target Track: 3rd Ibn Ahmad Al-Biruni Science Fest 2026 (Robodemy)
+//               & ZAN Tech 6x4 ft Challenge Practice Track (3 cm line)
+//
 // Board:        Arduino Nano (ATmega328P)
 // Sensor Array: TechShopBD Digital IR Sensor Array TCRT-10RC
 //               (Rise-Time Mode: LOW -> HIGH with LED ON = HIGH)
 // Motor Driver: Dual TB6612FNG (STBY -> 5V, VCC -> 5V, VM -> 7V)
 // Motors:       2x N20 6V 500RPM
-// Track Spec:   Printed 3 cm black line with:
-//                 - Acute-angle (35-45 deg) V-turns & 90 deg turns
-//                 - '+' cross intersections
-//                 - Dashed / broken line gaps
-//                 - Oval loop (Left-Hand Rule exit) & Diamond Y-split
-//                 - Non-locking Finish Box stop (checkpoint-resume ready!)
+//
+// Handled Obstacles:
+//   1. Staggered / Offset Dashed Lines (straight gap coasting + center-reset)
+//   2. 90-deg & Acute (35-60 deg) Zig-Zag Corners (edge memory + active brake)
+//   3. Dead-End Stems & Oval Whiskers (Reverse-to-line + 180-deg U-Turn)
+//   4. 4-Petal Flower & Flared Oval Y-Splits (priority-side masking + X crossing)
+//   5. Electronic Diode Symbols (|>| : T-junction + 60-deg + '+' cross)
+//   6. Double Figure-8 & Teardrop Crossing Loops (skew-tolerant '+' cross)
+//   7. Checkpoint-Friendly Non-Locking All-Black Stop (no recalibration needed)
 // ============================================================
 
 // -------------------- PIN CONFIGURATION --------------------
@@ -50,12 +56,16 @@ const bool INVERT_SENSOR_ORDER = true;
 // Set true for Black Line on White Surface, false for White Line on Black
 const bool BLACK_LINE_ON_WHITE = true;
 
+// Maze / Loop Turn Priority: -1 = Left-Hand Rule (Recommended), +1 = Right-Hand Rule
+const int8_t PRIORITY_DIR = -1;
+
 // Speed settings (0 - 255). Safe range for 6V N20 on 7V VM is up to ~215
-const int BASE_SPEED   = 95;      // Controlled competition speed for sharp 90 / acute turns
+const int BASE_SPEED   = 95;      // Controlled competition speed for technical obstacles
 const int MAX_SPEED    = 175;     // Max forward PWM limit
 const int MIN_SPEED    = -135;    // Max reverse PWM for inner wheel during PID curves
-const int TURN_SPEED   = 100;     // Crisp, low-overshoot pivot speed for 90 / acute / oval turns
-const int GAP_SPEED    = 95;      // Straight coast speed across dashed-line gaps
+const int TURN_SPEED   = 100;     // Crisp, low-overshoot pivot speed for corners/diodes/loops
+const int GAP_SPEED    = 95;      // Straight coast speed across staggered dashed-line gaps
+const int REV_SPEED    = 90;      // Reverse speed when backing out of a dead-end stub
 
 // PID Gains (error range: -4500 to +4500, tuned for 3 cm wide black line)
 float Kp = 0.050;                 // Proportional steering strength
@@ -63,15 +73,18 @@ float Ki = 0.000;                 // Integral gain (keep 0.0 for technical track
 float Kd = 0.420;                 // Derivative damping
 
 // Obstacle & Junction Timings (ms)
-const uint16_t CORNER_MEMORY_MS   = 550;  // Outer edge memory for sharp acute V-turns
-const uint16_t JUNCTION_STEP_MS   = 85;   // Forward step (~2.5 cm) to clear 3 cm 90-deg bar
+const uint16_t CORNER_MEMORY_MS   = 500;  // Outer edge memory window for acute V-turns
+const uint16_t CORNER_LOCK_MS     = 180;  // Prevent opposite-edge noise from flipping corner dir
+const uint16_t CENTER_CLEAR_MS    = 55;   // Clean centered tracking clears cornerMemory (staggered dashes!)
+const uint16_t JUNCTION_STEP_MS   = 85;   // Forward step (~2.5 cm) to clear 3 cm bar & verify '+' cross
 const uint16_t ACUTE_CLEAR_MS     = 85;   // Extra clear window on fat acute V-wedges
 const uint16_t CROSS_VERIFY_MS    = 50;   // Extra step at T/+ to distinguish T-junction vs '+' cross
-const uint16_t ALL_BLACK_STOP_MS  = 280;  // Continuous ALL-10-BLACK time before stopping
-const uint16_t START_IGNORE_MS    = 3000; // Ignore all-black stop during first 3s (Start Box)
-const uint16_t GAP_STRAIGHT_MS    = 380;  // Drive straight across dashed-line gaps
-const uint16_t TURN_MIN_KICK_MS   = 120;  // Min kick-off when leaving continuing straight line (Oval Exit)
-const uint16_t TURN_TIMEOUT_MS    = 1300; // Safety timeout for committed pivot (covers 150-deg acute turns)
+const uint16_t ALL_BLACK_STOP_MS  = 280;  // Continuous ALL-BLACK time before non-locking stop
+const uint16_t START_IGNORE_MS    = 4000; // Ignore Finish-Box stop during first 4s (leaving Start Box)
+const uint16_t GAP_STRAIGHT_MS    = 250;  // Max straight coast for staggered dashed-line gaps (~6-7 cm)
+const uint16_t DEAD_END_REV_MS    = 380;  // Max reverse time to re-acquire a dead-end stub before U-turn
+const uint16_t TURN_MIN_KICK_MS   = 120;  // Min blind kick-off when turning off a continuing straight line
+const uint16_t TURN_TIMEOUT_MS    = 1400; // Safety timeout for committed pivot (covers 180-deg U-turns)
 const uint16_t BRAKE_MS           = 35;   // Active short-brake after turn to stop dead-center
 
 // Sensor acquisition & loop timing
@@ -95,16 +108,19 @@ volatile uint8_t *sensorInReg[NUM_SENSORS];
 float lastError = 0.0;
 float integral  = 0.0;
 
-// Locked edge memory for acute V-turns (never overwritten by center PID wobble)
+// Locked outer-edge memory for sharp acute V-turns
 int8_t cornerMemory = 0;               // -1 = Left edge seen, +1 = Right edge seen, 0 = none
 unsigned long cornerMemoryTime = 0;
-int8_t lastErrorDir = -1;              // Fallback direction (default Left)
+
+// Clean-centered timer (resets cornerMemory on staggered dashed bars!)
+bool isCleanCentered = false;
+unsigned long centeredStartMs = 0;
 
 // Dashed-line gap tracking
 bool inGap = false;
 unsigned long gapStartMs = 0;
 
-// Start timestamp (to ignore Start Box during first 3s)
+// Start timestamp (ignores Start Box during first 4s)
 unsigned long runStartMs = 0;
 
 // -------------------- MOTOR FUNCTIONS --------------------
@@ -147,7 +163,7 @@ void setMotors(int leftSpeed, int rightSpeed) {
   setRightMotor(rightSpeed);
 }
 
-// TB6612FNG active short-brake (kills momentum cleanly)
+// TB6612FNG active short-brake (stops wheels crisply without coasting)
 void brakeMotors(uint16_t durationMs) {
   digitalWrite(AIN1, HIGH);
   digitalWrite(AIN2, HIGH);
@@ -254,15 +270,23 @@ void calibrateSensors() {
     }
   }
 
-  // Solid LED for 1.5s = Ready, place robot centered on the line
+  // Solid LED for 1.5s = Ready, place robot centered on the Start line
   digitalWrite(STATUS_LED, HIGH);
   delay(1500);
   digitalWrite(STATUS_LED, LOW);
 }
 
-// -------------------- COMMITTED TURN & NON-LOCKING STOP --------------------
+// -------------------- COMMITTED TURN, U-TURN & STOP --------------------
+void resetTrackingState() {
+  lastError = 0.0;
+  integral = 0.0;
+  cornerMemory = 0;
+  isCleanCentered = false;
+  inGap = false;
+}
+
 // dir: -1 = Left pivot, +1 = Right pivot
-// leaveOldLine: true when turning off a continuing straight line (e.g. Oval Exit)
+// leaveOldLine: true when turning off a continuing straight line (Oval/Diode exit or U-turn)
 void executeTurn(int8_t dir, bool leaveOldLine) {
   int leftSpd  = (dir < 0) ? -TURN_SPEED : TURN_SPEED;
   int rightSpd = (dir < 0) ? TURN_SPEED  : -TURN_SPEED;
@@ -293,10 +317,32 @@ void executeTurn(int8_t dir, bool leaveOldLine) {
 
   // Phase 3: Active short-brake to stop rotation dead-center on the new line
   brakeMotors(BRAKE_MS);
-  lastError = 0.0;
-  integral = 0.0;
-  cornerMemory = 0;
-  inGap = false;
+  resetTrackingState();
+}
+
+// Dead-End Recovery (for Zig-Zag vertical stems, Oval whiskers, Diagonal box stub):
+// Backs straight up onto the dead-end tip, then performs a clean 180-deg U-turn.
+void handleDeadEndRecovery() {
+  brakeMotors(25);
+  setMotors(-REV_SPEED, -REV_SPEED);
+
+  unsigned long tRev = millis();
+  uint8_t activeCount = 0;
+  bool foundStub = false;
+
+  while (millis() - tRev < DEAD_END_REV_MS) {
+    updateNormalizedSensors(activeCount);
+    if (activeCount > 0) {
+      foundStub = true;
+      break;
+    }
+  }
+
+  // Step back slightly more so wheels sit solidly on the stub before U-turn
+  if (foundStub) {
+    delay(35);
+  }
+  executeTurn(PRIORITY_DIR, foundStub);
 }
 
 // Non-locking All-Black Stop:
@@ -308,29 +354,25 @@ void waitWhileAllBlack() {
   digitalWrite(STATUS_LED, HIGH);
 
   uint8_t activeCount = 10;
-  // Stay stopped as long as sensors see all-black (Finish Box / air)
   while (activeCount >= 8) {
     updateNormalizedSensors(activeCount);
     delay(15);
   }
 
-  // Placed back on a white+black track / checkpoint -> brief settle then resume!
+  // Placed back on track / checkpoint -> brief settle then auto-resume!
   delay(250);
   digitalWrite(STATUS_LED, LOW);
-  lastError = 0.0;
-  integral = 0.0;
-  cornerMemory = 0;
-  inGap = false;
+  resetTrackingState();
 }
 
-// Handles all-black events: '+' Cross vs T-Junction (Oval Entry) vs Finish Box
+// Handles all-black events: '+' Cross (Top Loops / Flower X / Diode Cathode),
+// T-Junction (Diode Base / Oval Entry), or Finish Box / Lifted in Air
 void handleAllBlackJunction() {
   setMotors(BASE_SPEED, BASE_SPEED);
   unsigned long tStart = millis();
   uint8_t activeCount = 0;
   bool exitedAllBlack = false;
 
-  // Monitor how long ALL sensors (9-10) stay continuously black
   while (millis() - tStart < ALL_BLACK_STOP_MS) {
     updateNormalizedSensors(activeCount);
     if (activeCount < 9) {
@@ -339,27 +381,86 @@ void handleAllBlackJunction() {
     }
   }
 
-  // Continuously ALL-BLACK for >= 280 ms (and past Start Box) -> Stop until moved to a line!
   if (!exitedAllBlack && (millis() - runStartMs > START_IGNORE_MS)) {
     waitWhileAllBlack();
     return;
   }
 
-  // Step forward briefly to distinguish '+' Cross vs Oval-Entry T-Junction
+  // Step forward briefly to clearly inspect what lies past the bar
   unsigned long stepEnd = millis() + CROSS_VERIFY_MS;
   while (millis() < stepEnd) {
     updateNormalizedSensors(activeCount);
   }
 
   if (activeCount == 0) {
-    // T-Junction (Oval Entry): Left-Hand Rule -> Turn Left!
-    executeTurn(-1, false);
+    // T-Junction (e.g. Diode flat base or Oval top entry): take PRIORITY_DIR!
+    executeTurn(PRIORITY_DIR, false);
   } else {
-    // '+' Cross intersection: drive straight across!
-    cornerMemory = 0;
-    inGap = false;
-    lastError = 0.0;
+    // '+' Cross (Top Figure-8 / Teardrop loops, Flower X-center, Diode cathode):
+    // Keep driving straight across!
+    resetTrackingState();
   }
+}
+
+// Handles a wide 90-deg / T-branch on side `dir` (-1 = Left, +1 = Right)
+void handleWideBranch(int8_t dir) {
+  setMotors(BASE_SPEED, BASE_SPEED);
+  unsigned long tStep = millis();
+  uint8_t activeCount = 0;
+  bool sawOppositeToo = false;
+
+  // Step ~2.5 cm to clear 3 cm bar & check outer 3 sensors on opposite side
+  // (protects curved '+' crosses on Top Figure-8 & Teardrop loops!)
+  while (millis() - tStep < JUNCTION_STEP_MS) {
+    updateNormalizedSensors(activeCount);
+    if (dir < 0) {
+      if (sensorBin[7] || sensorBin[8] || sensorBin[9]) {
+        sawOppositeToo = true;
+      }
+    } else {
+      if (sensorBin[0] || sensorBin[1] || sensorBin[2]) {
+        sawOppositeToo = true;
+      }
+    }
+    if (activeCount == 0) {
+      break;  // Cleared corner vertex early -> turn immediately!
+    }
+  }
+
+  if (sawOppositeToo) {
+    handleAllBlackJunction();
+    return;
+  }
+
+  bool straightStillThere = (sensorBin[4] || sensorBin[5]);
+
+  // If this is our Priority side (e.g. Left on Left-Hand Rule):
+  // ALWAYS turn (handles 90-deg Left, Acute Left, Oval Exit Left-T, Diode Left-T)!
+  if (dir == PRIORITY_DIR) {
+    executeTurn(dir, straightStillThere);
+    return;
+  }
+
+  // Non-priority side (e.g. Right on Left-Hand Rule):
+  // Turn ONLY if there is NO continuing straight line!
+  if (!straightStillThere) {
+    executeTurn(dir, false);
+    return;
+  }
+
+  // If still on a fat acute V-wedge, step up to ACUTE_CLEAR_MS more to see if tip ends
+  unsigned long tExtra = millis();
+  while (millis() - tExtra < ACUTE_CLEAR_MS) {
+    updateNormalizedSensors(activeCount);
+    if (activeCount == 0 || (!sensorBin[4] && !sensorBin[5])) {
+      executeTurn(dir, false);
+      return;
+    }
+  }
+
+  // Straight path genuinely continues (non-priority T) -> keep going straight
+  cornerMemory = dir;
+  cornerMemoryTime = millis();
 }
 
 // -------------------- SETUP & MAIN LOOP --------------------
@@ -407,92 +508,35 @@ void loop() {
     cornerMemory = 0;
   }
 
-  // ---- 1. ALL-BLACK: '+' Cross, Oval-Entry T-Junction, or Finish Box / Lifted ----
+  // ---- 1. ALL-BLACK: '+' Cross, T-Junction, Flower X-Center, or Finish Box ----
   if (activeCount >= 9 || (farLeft && farRight && center)) {
     handleAllBlackJunction();
     return;
   }
 
-  // ---- 2. WIDE LEFT BRANCH (90-deg Left, Acute Left V-turn, OR Oval-Exit Left-T) ----
-  // Left-Hand Rule: ALWAYS take a confirmed Left branch!
-  if (farLeft && leftHalfCount >= 4 && !farRight) {
-    setMotors(BASE_SPEED, BASE_SPEED);
-    unsigned long tStep = millis();
-    bool sawRightToo = false;
-
-    // Step ~2.5 cm to clear 3 cm bar & verify it isn't a skewed '+' cross
-    while (millis() - tStep < JUNCTION_STEP_MS) {
-      updateNormalizedSensors(activeCount);
-      if (sensorBin[8] || sensorBin[9]) {
-        sawRightToo = true;
-      }
-      if (activeCount == 0) {
-        break;  // Cleared corner vertex early -> turn immediately!
-      }
-    }
-
-    if (sawRightToo) {
-      handleAllBlackJunction();
-    } else {
-      bool straightStillThere = (sensorBin[4] || sensorBin[5]);
-      executeTurn(-1, straightStillThere);
-    }
+  // ---- 2. WIDE LEFT BRANCH (Requires center black so staggered offset dashes don't false-trigger!) ----
+  if (farLeft && center && leftHalfCount >= 4 && !farRight) {
+    handleWideBranch(-1);
     return;
   }
 
-  // ---- 3. WIDE RIGHT BRANCH (90-deg Right OR Acute Right V-turn) ----
-  if (farRight && rightHalfCount >= 4 && !farLeft) {
-    setMotors(BASE_SPEED, BASE_SPEED);
-    unsigned long tStep = millis();
-    bool sawLeftToo = false;
-
-    // Step ~2.5 cm to clear the 3 cm horizontal bar of a 90-deg corner
-    while (millis() - tStep < JUNCTION_STEP_MS) {
-      updateNormalizedSensors(activeCount);
-      if (sensorBin[0] || sensorBin[1]) {
-        sawLeftToo = true;
-      }
-      if (activeCount == 0) {
-        break;  // Cleared corner early -> turn right immediately!
-      }
-    }
-
-    if (sawLeftToo) {
-      handleAllBlackJunction();
-      return;
-    }
-
-    // If center cleared -> pure 90-deg or acute Right corner -> Turn Right!
-    if (!sensorBin[4] && !sensorBin[5]) {
-      executeTurn(1, false);
-      return;
-    }
-
-    // If still on a fat acute V-wedge, step up to ACUTE_CLEAR_MS more to see if tip ends
-    unsigned long tExtra = millis();
-    while (millis() - tExtra < ACUTE_CLEAR_MS) {
-      updateNormalizedSensors(activeCount);
-      if (activeCount == 0 || (!sensorBin[4] && !sensorBin[5])) {
-        executeTurn(1, false);
-        return;
-      }
-    }
-
-    // Straight path genuinely continues (Right-T) -> keep straight, remember right
-    cornerMemory = 1;
-    cornerMemoryTime = millis();
+  // ---- 3. WIDE RIGHT BRANCH (Requires center black so staggered offset dashes don't false-trigger!) ----
+  if (farRight && center && rightHalfCount >= 4 && !farLeft) {
+    handleWideBranch(1);
     return;
   }
 
-  // ---- 4. ALL WHITE (Line Lost: Acute V-Turn Vertex OR Dashed-Line Gap) ----
-  // NEVER stops here! Either pivots into remembered corner or drives straight across gap.
+  // ---- 4. ALL WHITE (Acute V-Turn Vertex OR Staggered Dashed Gap OR Dead-End Stub) ----
   if (activeCount == 0) {
+    isCleanCentered = false;
+
+    // Fresh outer-edge memory -> Acute V-turn vertex -> pivot immediately!
     if (cornerMemory != 0) {
       executeTurn(cornerMemory, false);
       return;
     }
 
-    // No outer edge was seen -> DASHED LINE GAP: drive straight smoothly!
+    // No outer edge seen -> Drive straight across Staggered Dashed-Line gap!
     if (!inGap) {
       inGap = true;
       gapStartMs = millis();
@@ -502,17 +546,30 @@ void loop() {
     if (millis() - gapStartMs < GAP_STRAIGHT_MS) {
       setMotors(GAP_SPEED, GAP_SPEED);
     } else {
-      // Fallback search if genuinely drifted off track
-      executeTurn(lastErrorDir, false);
+      // Still all-white after GAP_STRAIGHT_MS -> Dead-End Stub! Reverse & U-turn!
+      handleDeadEndRecovery();
     }
     return;
   }
 
   inGap = false;
 
-  // ---- 5. LOCK OUTER EDGE FOR SHARP ACUTE (35-45 deg) V-TURNS ----
-  // Once locked on one side, don't let opposite noise overwrite within first 200 ms!
-  bool memoryFreshLock = (cornerMemory != 0 && (millis() - cornerMemoryTime < 200));
+  // ---- 5. CLEAN-CENTERED RESET (CRITICAL FOR STAGGERED OFFSET DASHED LINE!) ----
+  // Once centered on a staggered dash bar for >= 55 ms, clear cornerMemory so the
+  // next white gap glides dead-straight instead of falsely spinning!
+  if (center && !farLeft && !farRight && activeCount <= 4) {
+    if (!isCleanCentered) {
+      isCleanCentered = true;
+      centeredStartMs = millis();
+    } else if (millis() - centeredStartMs >= CENTER_CLEAR_MS) {
+      cornerMemory = 0;
+    }
+  } else {
+    isCleanCentered = false;
+  }
+
+  // ---- 6. LOCK OUTER EDGE FOR SHARP ACUTE (35-60 deg) V-TURNS ----
+  bool memoryFreshLock = (cornerMemory != 0 && (millis() - cornerMemoryTime < CORNER_LOCK_MS));
   if (!memoryFreshLock) {
     if (farLeft && !farRight) {
       cornerMemory = -1;
@@ -523,16 +580,19 @@ void loop() {
     }
   }
 
-  // ---- 6. DIAMOND Y-SPLIT HANDLER ----
+  // ---- 7. Y-SPLIT HANDLER (4-Petal Flower, Flared Oval, Reverse Diode) ----
+  // When center is white while BOTH left and right sides see black,
+  // mask out the non-priority half so PID hugs the priority leg cleanly!
   bool leftHasLine  = sensorBin[0] || sensorBin[1] || sensorBin[2] || sensorBin[3];
   bool rightHasLine = sensorBin[6] || sensorBin[7] || sensorBin[8] || sensorBin[9];
   bool isYSplit     = (!center && leftHasLine && rightHasLine);
 
   unsigned long weightedSum = 0;
   unsigned long sum = 0;
-  uint8_t maxIdx = isYSplit ? 5 : NUM_SENSORS;
+  uint8_t startIdx = (isYSplit && PRIORITY_DIR > 0) ? 5 : 0;
+  uint8_t endIdx   = (isYSplit && PRIORITY_DIR < 0) ? 5 : NUM_SENSORS;
 
-  for (uint8_t i = 0; i < maxIdx; i++) {
+  for (uint8_t i = startIdx; i < endIdx; i++) {
     weightedSum += (unsigned long)sensorNorm[i] * (i * 1000UL);
     sum += (unsigned long)sensorNorm[i];
   }
@@ -545,13 +605,7 @@ void loop() {
   int position = (int)(weightedSum / sum);
   float error = (float)(position - 4500);
 
-  if (error < -600) {
-    lastErrorDir = -1;
-  } else if (error > 600) {
-    lastErrorDir = 1;
-  }
-
-  // ---- 7. STANDARD PID CONTROL ----
+  // ---- 8. STANDARD PID CONTROL ----
   integral = constrain(integral + error, -10000.0f, 10000.0f);
   float derivative = error - lastError;
   lastError = error;
