@@ -1,0 +1,19 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Arduino / Build artifacts
+*.hex
+*.elf
+*.bin
+*.eep
+build/
+
+# Editors / IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
