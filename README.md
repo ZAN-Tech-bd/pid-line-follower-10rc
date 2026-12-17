@@ -1,8 +1,12 @@
 # PID Line Follower Robot (10-Sensor TCRT-10RC)
 
-A high-precision **10-channel PID Line Follower Robot (LFR)** built by **ZAN Tech**, powered by an **Arduino Nano (ATmega328P)**, a **TechShopBD Digital IR Sensor Array (TCRT-10RC)**, a **Dual TB6612FNG** motor driver, and **N20 6V 500RPM** micro metal gear motors.
+A competition-grade **10-channel PID Line Follower Robot (LFR)** built by **ZAN Tech**, powered by an **Arduino Nano (ATmega328P)**, a **TechShopBD Digital IR Sensor Array (TCRT-10RC)**, a **Dual TB6612FNG** motor driver, and **N20 6V 500RPM** micro metal gear motors.
 
-Designed to track straightaways, smooth curves, sharp 90° corners, acute-angle zigzags, and intersections with a fixed **400 Hz PID control loop** and automatic per-sensor startup calibration.
+This repository includes everything needed to build, print, test, tune, and practice with the robot:
+- **Competition PID Firmware** (`lfr_pid/`) with 4× oversampling for printed 3 cm tracks, Left-Hand Rule loop exit, acute V-turn memory lock, dashed-line gap coasting, Diamond Y-split tracking, and checkpoint-friendly non-locking stop
+- **Modular Bring-Up Sketches** (`sensor_test/`, `motor_test/`)
+- **Custom 3D-Printable Chassis CAD** (`cad/`) — support-free `.STL` files + Fusion 360 editable `.STEP` solids
+- **Printable 6×4 ft Challenge Practice Track** (`print_track/`) — exact 3.00 cm line width in PDF, SVG, and PNG
 
 ![ZAN Tech PID Line Follower Robot on Track](doc/lfr-track-run.jpeg)
 
@@ -15,6 +19,8 @@ Designed to track straightaways, smooth curves, sharp 90° corners, acute-angle 
 - [Bill of Materials (Hardware)](#bill-of-materials-hardware)
 - [Power Distribution Architecture](#power-distribution-architecture)
 - [Complete Pin Connections](#complete-pin-connections)
+- [3D-Printable Chassis (CAD)](#3d-printable-chassis-cad)
+- [Printable 6×4 ft Practice Track](#printable-6x4-ft-practice-track)
 - [Engineering Notes & Hardware Findings](#engineering-notes--hardware-findings)
 - [Step-by-Step Build, Test & Deployment](#step-by-step-build-test--deployment)
 - [Operating & Auto-Calibration Procedure](#operating--auto-calibration-procedure)
@@ -25,12 +31,16 @@ Designed to track straightaways, smooth curves, sharp 90° corners, acute-angle 
 
 ## Key Features
 
-- **10-Sensor High-Resolution Tracking:** Uses all 10 TCRT5000 channels (1 cm pitch, 9 cm total span) for sub-centimeter weighted line position (`0` to `9000`, center `4500`).
-- **Fast Direct-Port Rise-Time Acquisition:** Reads the TCRT-10RC array with cached AVR port registers (`portInputRegister`) — no external libraries required.
-- **Per-Sensor Auto-Calibration:** 4-second startup calibration sweeps and normalizes every individual sensor to `0–1000`, compensating for phototransistor sensitivity variance across channels.
-- **Deterministic 400 Hz PID Loop:** Fixed `2500 µs` loop period keeps the derivative term (`Kd`) smooth and free of timing jitter.
-- **Sharp Turn & Line-Loss Recovery:** Remembers the last seen side (`lastTurnDir`) and pivots cleanly on 90° and acute-angle corners; drives straight across all-black intersections (`>= 8` active sensors).
-- **Modular Bring-Up Sketches:** Includes standalone `sensor_test` and `motor_test` sketches so hardware can be verified step by step before running full PID.
+- **10-Sensor High-Resolution Tracking:** Uses all 10 TCRT5000 channels (1 cm pitch, 9 cm total span) for smooth weighted line position (`0` to `9000`, center `4500`).
+- **4× Oversampled Direct-Port Rise-Time Acquisition:** Reads the TCRT-10RC array via cached AVR port registers (`portInputRegister`) with 4× oversampling — boosting contrast resolution on glossy printed PVC/flex tracks with zero external libraries.
+- **Per-Sensor Auto-Calibration (5 s):** Sweeps and normalizes every individual channel independently to `0–1000`, compensating for phototransistor sensitivity differences and lower-contrast printed ink.
+- **Deterministic 333 Hz PID Loop:** Fixed `3000 µs` loop period keeps the derivative term (`Kd`) smooth and jitter-free.
+- **Competition Obstacle State Machine:**
+  - **90° & Acute (35°–45°) V-Turns:** Outer-edge `cornerMemory` locking (immune to center PID wobble) + 2-phase committed pivot + `35 ms` TB6612FNG active short-brake.
+  - **Oval Loop Exit (Left-Hand Rule):** Steps forward to confirm Left-T vs `+` cross, leaves the continuing oval edge cleanly, and locks onto the exit branch.
+  - **Dashed / Broken Lines:** Coasts straight (`GAP_SPEED`) across white gaps whenever no corner edge was seen beforehand.
+  - **`+` Cross Intersections & Diamond Y-Splits:** Drives straight across `+` crosses; detects center-white Y-splits and biases smoothly onto the left leg.
+  - **Checkpoint-Friendly Non-Locking Stop:** Stops motors only when 9–10 sensors stay continuously black for `>= 280 ms` (Finish Box or lifted in air) and **automatically resumes** when placed back on any checkpoint line — no reset or recalibration required!
 
 ---
 
@@ -39,14 +49,28 @@ Designed to track straightaways, smooth curves, sharp 90° corners, acute-angle 
 ```text
 pid-line-follower-10rc/
 ├── lfr_pid/
-│   └── lfr_pid.ino               # Main 10-sensor PID Line Follower firmware
+│   └── lfr_pid.ino                                # Main competition 10-sensor PID LFR firmware
 ├── sensor_test/
-│   └── sensor_test.ino           # Standalone 10-channel TCRT-10RC Serial test sketch
+│   └── sensor_test.ino                            # Standalone 10-channel TCRT-10RC Serial test
 ├── motor_test/
-│   └── motor_test.ino            # Standalone TB6612FNG Left/Right/Forward/Reverse test
+│   └── motor_test.ino                             # Standalone TB6612FNG Left/Right/Fwd/Rev test
+├── cad/
+│   ├── generate_chassis.py                        # Parametric build123d CAD generator script
+│   ├── zantech_lfr_chassis.stl / .step            # Main support-free chassis (153 x 106 mm)
+│   ├── zantech_lfr_motor_mount.stl / .step        # Coaxial N20 motor clamp (print 2x)
+│   ├── zantech_lfr_sensor_spacer_10mm.stl / .step # 10 mm TCRT-10RC spacer (print 2x)
+│   └── zantech_lfr_caster_shim_6.5mm.stl / .step  # Optional 6.5 mm front ball-caster shim
+├── print_track/
+│   ├── lfr_challenge_track_6x4ft_3cm.pdf          # Print-ready 6x4 ft challenge track (3 cm line)
+│   ├── lfr_challenge_track_6x4ft_3cm.svg          # Editable vector source (3 cm line)
+│   ├── lfr_challenge_track_6x4ft_3cm_print.png    # High-res print PNG
+│   └── lfr_challenge_track_6x4ft_preview_annotated.png
 ├── doc/
-│   ├── lfr-track-run.jpeg        # Robot running on the ZAN Tech track
-│   └── TCRT-10RC-User-Manual.pdf # TechShopBD TCRT-10RC sensor array manual
+│   ├── lfr-track-run.jpeg                         # Robot running on the ZAN Tech track
+│   ├── prototype-top-dimensions.jpeg              # Prototype top layout with ruler measurements
+│   ├── chassis-3d-preview.png                     # 4-view 3D render & annotated 2D CAD blueprint
+│   ├── competition-track-reference.jpeg           # Target competition track reference
+│   └── TCRT-10RC-User-Manual.pdf                  # TechShopBD TCRT-10RC sensor array manual
 ├── .gitignore
 └── README.md
 ```
@@ -57,13 +81,14 @@ pid-line-follower-10rc/
 
 | Component | Model / Specification | Qty | Purpose |
 |---|---|---:|---|
-| **Microcontroller** | Arduino Nano (ATmega328P, New Bootloader) | 1 | Sensor acquisition & 400 Hz PID control |
+| **Microcontroller** | Arduino Nano (ATmega328P, New Bootloader) | 1 | Sensor acquisition & 333 Hz PID control |
 | **IR Sensor Array** | TechShopBD Digital IR Sensor Array **TCRT-10RC** ([Product](https://techshopbd.com/product/digital-ir-sensor-array-10rc) / [Manual](doc/TCRT-10RC-User-Manual.pdf)) | 1 | 10-channel line detection (1 cm spacing) |
-| **Motor Driver** | Dual **TB6612FNG** (`TB717A3 6612FNG`) | 1 | Dual H-bridge MOSFET driver with PWM |
+| **Motor Driver** | Dual **TB6612FNG** (`TB717A3 6612FNG`) | 1 | Dual H-bridge MOSFET driver with active braking |
 | **Motors** | **N20 6V 500RPM** Micro Metal Gear Motor | 2 | Differential drive (Left & Right) |
 | **Buck Converter** | **LM2596S** Adjustable DC-DC Step-Down 3A (Premium) | 1 | Steps 11.1V LiPo down to regulated **7.0V** |
 | **Battery** | **Wild Scorpion 11.1V (3S) 1100mAh 25C** LiPo | 1 | Main robot power source |
-| **Chassis Hardware** | Wheels, motor mounts, front **ball caster** | 1 set | Sets sensor ground clearance to ~1.2 cm |
+| **Power Switch** | Mini Rocker Switch (KCD11, `13.5 × 19.2 mm` cutout) | 1 | Main battery cutoff switch |
+| **Chassis & Hardware** | 3D-printed chassis (`cad/`), 43 mm N20 rubber wheels, front ball caster, M3 screws/nuts | 1 set | Coaxial motor alignment & ~8 mm sensor clearance |
 
 ---
 
@@ -71,7 +96,7 @@ pid-line-follower-10rc/
 
 ```mermaid
 flowchart LR
-    BAT["3S LiPo Battery\n11.1V 1100mAh 25C"] --> BUCK["LM2596S Buck Converter\nTuned to 7.0V"]
+    BAT["3S LiPo Battery\n11.1V 1100mAh 25C"] --> SW["Power Switch"] --> BUCK["LM2596S Buck Converter\nTuned to 7.0V"]
     BUCK -- "7.0V" --> VM["TB6612FNG VM\n(Motor Power)"]
     BUCK -- "7.0V" --> VIN["Arduino Nano VIN\n(Onboard 5V Regulator)"]
     VIN -- "Regulated 5.0V" --> V5["Arduino Nano 5V Pin"]
@@ -84,8 +109,8 @@ flowchart LR
 ### Critical Power Rules
 1. **Tune LM2596S BEFORE connecting electronics:** Measure the buck converter output with a multimeter and lock it at **`7.0V`** before wiring it to `VIN` and `VM`.
 2. **Never connect `STBY` to `VM`:** On TB6612FNG, `STBY` is a **5V logic input** (abs. max 6V). Connecting it to `7V` or `11.1V` risks destroying the driver's logic stage. Always wire `STBY` to **Nano `5V`** (together with `VCC`).
-3. **Never feed `7V` into Nano `5V`:** `7.0V` goes strictly to **`Nano VIN`** and **`TB6612FNG VM`**. Nano's onboard 5V regulator provides clean, isolated `5V` logic power to the sensor array and motor driver, preventing brownout resets during sharp motor reversals.
-4. **Protect the 6V N20 motors on 7V `VM`:** Firmware caps forward PWM (`MAX_SPEED = 185`, safe up to `~215`) so average motor voltage stays within safe thermal limits while preserving crisp torque.
+3. **Never feed `7V` into Nano `5V`:** `7.0V` goes strictly to **`Nano VIN`** and **`TB6612FNG VM`**. Nano's onboard 5V regulator provides clean `5V` logic power to the sensor array and driver, preventing brownout resets during sharp motor reversals.
+4. **Protect 6V N20 motors on 7V `VM`:** Firmware caps forward PWM (`MAX_SPEED = 175`, safe up to `~215`) to keep motor temperature low while maintaining crisp torque.
 5. **Common Ground (`GND`):** Battery `-`, LM2596S `GND`, Arduino Nano `GND`, TB6612FNG `GND`, and TCRT-10RC `GND` must share a solid common ground.
 
 ---
@@ -111,7 +136,7 @@ flowchart LR
 | `GND` | `GND` | Common ground |
 
 > **Why `D11` & `D12` instead of `A6` & `A7`?**
-> On Arduino Nano (ATmega328P), `A0–A5` support full digital I/O, but **`A6` and `A7` are analog-input-only pins** without internal digital output drivers (`DDR`/`PORT`). RC-timing sensors require switching each pin between `OUTPUT` and `INPUT`, so `A6`/`A7` cannot read them. `D0`/`D1` (UART Serial) and `D13` (onboard LED) are also avoided for sensor signal lines.
+> On Arduino Nano (ATmega328P), `A0–A5` support full digital I/O, but **`A6` and `A7` are analog-input-only pins** without digital output drivers (`DDR`/`PORT`). RC-timing sensors require switching each pin between `OUTPUT` and `INPUT`, so `A6`/`A7` cannot read them. `D0`/`D1` (Serial) and `D13` (onboard LED) are also avoided for sensor signal lines.
 
 ### 2. Dual TB6612FNG Motor Driver → Arduino Nano & Motors
 
@@ -132,111 +157,136 @@ flowchart LR
 
 ---
 
+## 3D-Printable Chassis (CAD)
+
+A custom, **100% support-free** competition chassis designed specifically for this hardware stack (`cad/`), replacing hot-glued motor alignment with coaxial M3-bolted N20 motor mounts and centering the 3S LiPo directly over the drive axle.
+
+![ZAN Tech 10RC LFR 3D Chassis Preview and 2D Blueprint](doc/chassis-3d-preview.png)
+
+### Parts List (Ready for 3D Printing & Fusion 360)
+
+| Part | Qty | Dimensions | 3D Print (`.STL`) | Fusion 360 (`.STEP`) | Est. PLA |
+|---|---:|---|---|---|---:|
+| **Main Chassis** | 1× | `153 × 106 × 6.0 mm` | [zantech_lfr_chassis.stl](cad/zantech_lfr_chassis.stl) | [zantech_lfr_chassis.step](cad/zantech_lfr_chassis.step) | ~23.5 g |
+| **N20 Motor Mount Clamp** | 2× | `20 × 26 × 12.6 mm` | [zantech_lfr_motor_mount.stl](cad/zantech_lfr_motor_mount.stl) | [zantech_lfr_motor_mount.step](cad/zantech_lfr_motor_mount.step) | ~1.3 g ea |
+| **TCRT-10RC 10 mm Spacer** | 2× | `Ø7.6 × 10.0 mm` | [zantech_lfr_sensor_spacer_10mm.stl](cad/zantech_lfr_sensor_spacer_10mm.stl) | [zantech_lfr_sensor_spacer_10mm.step](cad/zantech_lfr_sensor_spacer_10mm.step) | ~0.2 g ea |
+| **Ball Caster 6.5 mm Shim** | 1× *(opt.)* | `42 × 15 × 6.5 mm` | [zantech_lfr_caster_shim_6.5mm.stl](cad/zantech_lfr_caster_shim_6.5mm.stl) | [zantech_lfr_caster_shim_6.5mm.step](cad/zantech_lfr_caster_shim_6.5mm.step) | ~1.9 g |
+
+- **Parametric Generator:** [`cad/generate_chassis.py`](cad/generate_chassis.py) (`build123d` / OpenCASCADE B-Rep)
+- **Key Geometry:**
+  - **Wheel Track:** `106 mm` center-to-center (`126 mm` outer width with 43 mm N20 wheels)
+  - **Wheel Axle → Sensor Center:** `94 mm` (ideal 8–10 cm sweet spot for 3 cm lines & acute V-turns)
+  - **Ground Clearance (`Z=0`):** `26.5 mm` with 43 mm wheels → **TCRT-10RC tips sit at `~8.0 mm`** using the 10 mm spacers
+  - **Coaxial Motor Alignment:** 8× top-countersunk M3 holes sit completely flush under the 3S LiPo battery bay (`Y = -18..+18 mm`, centered on `Y = 0`)
+  - **Component Bays:** 400-pt breadboard (`82 × 55 mm`), 13-pin sensor cable slot (`38 × 6.5 mm`), LM2596S (`30 × 15 mm` M3 holes), KCD11 rocker switch (`13.5 × 19.2 mm`), slotted caster mount (`22–34 mm` span)
+- **Recommended Print Settings:** PLA or PETG, **Supports: OFF**, `0.2 mm` layer height, `3` perimeters, `25%` Gyroid infill (~28 g total). Print `zantech_lfr_motor_mount` upright with the motor tunnel vertical for zero supports and maximum layer strength.
+- **Editing in Fusion 360:** Open any `.step` file via **File → Open → Open from my computer** as a native editable solid body.
+
+---
+
+## Printable 6×4 ft Practice Track
+
+Ready-to-print **6 ft × 4 ft (`182.88 × 121.92 cm`)** challenge practice track with an exact **`3.00 cm`** black line width in [`print_track/`](print_track/):
+
+![6x4 ft LFR Challenge Track Annotated Preview](print_track/lfr_challenge_track_6x4ft_preview_annotated.png)
+
+- **Print-ready PDF:** [`print_track/lfr_challenge_track_6x4ft_3cm.pdf`](print_track/lfr_challenge_track_6x4ft_3cm.pdf)
+- **Editable Vector SVG:** [`print_track/lfr_challenge_track_6x4ft_3cm.svg`](print_track/lfr_challenge_track_6x4ft_3cm.svg)
+- **High-Res Print PNG:** [`print_track/lfr_challenge_track_6x4ft_3cm_print.png`](print_track/lfr_challenge_track_6x4ft_3cm_print.png)
+- **Included Obstacles (8 total):** Start/Stop Box (`26 × 26 cm`), 90° Crossing Loop, Flared Oval, 4-Petal Flower, Electronic Diode (`|>|`), Acute Zig-Zag with Dead-End Stems, 90°/45° Diagonal Box, and Staggered Offset Dashed Line.
+
+---
+
 ## Engineering Notes & Hardware Findings
 
-During hardware bring-up on this exact build, four practical discoveries made the difference between unreliable behavior and rock-solid tracking:
-
-1. **Sensor Mounting Height (~1.2 cm via Front Ball Caster):**
-   - Mounting the TCRT5000 array flush against the track (`0 mm` gap) causes the internal optical divider wall inside each TCRT5000 package to block reflected IR light from reaching the phototransistor — producing false black readings on white surfaces.
-   - Installing a front **ball caster** to lift the IR sensor tips to **`~12 mm` (1.2 cm)** above the track (within the 3–50 mm spec; ideal LFR range 5–15 mm) yielded clean, symmetric contrast across all 10 channels.
-2. **Rise-Time Polarity (`LOW → HIGH`) on this TCRT-10RC Board:**
-   - Standard QTR-RC code charges each pin `HIGH` and times the `HIGH → LOW` fall. Hardware rise/fall diagnostics on this TCRT-10RC unit revealed it operates in **Rise-Time mode** when `LED ON (D2) = HIGH`: driving each pin `LOW` for `50 µs`, releasing to `INPUT`, and counting fast port-read ticks until `HIGH`.
-   - Verified live readings on the ZAN Tech track (black line centered under `S5` and `S6`):
-     ```text
-     S1   S2   S3   S4   S5    S6    S7   S8   S9   S10  | Line
-     15   12   24   67   135   272   60   15   12   15   | . . . . # # . . . .
-     ```
-   - White surface: `~12–24` ticks | Black line edges (`S4`, `S7`): `60–67` ticks | Black line center (`S5`, `S6`): `135–272` ticks (~10×–20× separation with smooth analog-like edge gradients).
-3. **Per-Sensor Normalization:**
-   - Across the 10 individual TCRT5000 elements, full-black raw counts range from `~68` to `~272`. Startup auto-calibration records individual `sensorMin[i]` and `sensorMax[i]` values and maps every channel to `0–1000` so weighted center calculation has zero channel bias.
-4. **Sensor Array Orientation (`INVERT_SENSOR_ORDER = true`):**
-   - Because the sensor PCB is mounted with `S1` on the right side and `S10` on the left side relative to forward travel, `INVERT_SENSOR_ORDER` is set to `true` in `lfr_pid/lfr_pid.ino` so steering always corrects toward the line without re-soldering.
+1. **Sensor Mounting Height (~8–12 mm):** Mounting TCRT5000 sensors flush (`0 mm`) causes the internal optical divider wall to block reflected IR light (false black readings). Lifting IR tips to `8–12 mm` above the track yields clean, uniform separation across all 10 sensors.
+2. **Rise-Time Polarity (`LOW → HIGH`) on TCRT-10RC:** Hardware diagnostics confirmed this TCRT-10RC board operates in **Rise-Time mode** when `LED ON (D2) = HIGH`: discharging each pin `LOW` and polling `0 → 1` via direct port registers gives clean contrast on both matte tape and glossy printed banners:
+   - **Matte black tape (`1.2 cm`):** White `~12–24` | Black `~135–272`
+   - **Glossy printed 3 cm PVC banner (`1.2 cm`):** White `~8–14` | Black `~55–61` (enhanced 4× via oversampling in `lfr_pid.ino`)
+3. **Per-Sensor Normalization:** Individual TCRT5000 elements vary in sensitivity; 5-second startup calibration maps each sensor independently to `0–1000` with a printed-track-safe fallback (`delta >= 12` on the 4× summed scale).
+4. **Sensor Array Orientation (`INVERT_SENSOR_ORDER = true`):** Matches physical mounting (`S10` on Left, `S1` on Right) in firmware with no re-soldering.
 
 ---
 
 ## Step-by-Step Build, Test & Deployment
 
 ### Prerequisites
-- **Arduino IDE** (or `arduino-cli` with `arduino:avr` core installed)
-- Board selection: **Arduino Nano** → Processor: **ATmega328P** *(new bootloader; if using an older clone, select **ATmega328P (Old Bootloader)**)*
+- **Arduino IDE** or `arduino-cli` (`arduino:avr` core)
+- Board: **Arduino Nano** → Processor: **ATmega328P** *(new bootloader)*
 - Serial Monitor Baud Rate: **`115200`**
 
 ### Step 1 — Verify the 10-Sensor Array (`sensor_test`)
-Upload [`sensor_test/sensor_test.ino`](sensor_test/sensor_test.ino):
 ```bash
 arduino-cli compile --fqbn arduino:avr:nano:cpu=atmega328 sensor_test
 arduino-cli upload -p <SERIAL_PORT> --fqbn arduino:avr:nano:cpu=atmega328 sensor_test
 ```
-Open Serial Monitor at `115200` baud and move the robot across white and black surfaces:
-- White surface should print low counts (`~10–30`, `.`).
-- Black line should print high counts (`~65–275`, `#`).
-- Verify all 10 sensors respond cleanly from `S1` to `S10`.
+Open Serial Monitor (`115200` baud) and sweep across white and black to confirm all 10 sensors (`S1–S10`) respond cleanly.
 
 ### Step 2 — Verify Motor Directions (`motor_test`)
-Lift the robot's wheels off the table, power on the battery, and upload [`motor_test/motor_test.ino`](motor_test/motor_test.ino):
+Lift wheels off the surface, switch battery ON, and upload:
 ```bash
 arduino-cli compile --fqbn arduino:avr:nano:cpu=atmega328 motor_test
 arduino-cli upload -p <SERIAL_PORT> --fqbn arduino:avr:nano:cpu=atmega328 motor_test
 ```
-Confirm the 4-stage sequence (at gentle PWM `100`):
-1. **Left motor ONLY** spins forward (2.5 s)
-2. **Right motor ONLY** spins forward (2.5 s)
-3. **Both motors** spin forward (2.5 s)
-4. **Both motors** spin backward (2.0 s)
+Confirm: (1) Left forward → (2) Right forward → (3) Both forward → (4) Both backward.
 
-### Step 3 — Upload Full PID Firmware (`lfr_pid`)
-Upload [`lfr_pid/lfr_pid.ino`](lfr_pid/lfr_pid.ino):
+### Step 3 — Upload Competition PID Firmware (`lfr_pid`)
 ```bash
 arduino-cli compile --fqbn arduino:avr:nano:cpu=atmega328 lfr_pid
 arduino-cli upload -p <SERIAL_PORT> --fqbn arduino:avr:nano:cpu=atmega328 lfr_pid
 ```
-Disconnect USB before placing the robot on the track.
+Disconnect USB before running on the track.
 
 ---
 
 ## Operating & Auto-Calibration Procedure
 
-Every time the robot powers on (or the Nano `RESET` button is pressed):
-
-1. **Calibration Phase (4.0 seconds — Nano `L` LED blinks rapidly):**
-   - Motors remain stopped.
-   - Sweep the robot smoothly **side-to-side 2–3 times** across the black line and white surface so **all 10 sensors** experience both pure white and pure black.
-2. **Ready Phase (1.5 seconds — Nano `L` LED stays solid ON):**
-   - Place the robot straight over the black line and release it.
-3. **Run Phase (`L` LED turns OFF):**
-   - The robot automatically begins 400 Hz PID line following.
+1. **Calibration Phase (5.0 s — Nano `L` LED blinks rapidly):**
+   - Motors stay stopped.
+   - Sweep the robot smoothly **side-to-side 2–3 times** across both the 3 cm black line and white surface so **all 10 sensors** (far-left to far-right) see pure white and pure black.
+2. **Ready Phase (1.5 s — Nano `L` LED stays solid ON):**
+   - Place the robot centered on the black line and release it.
+3. **Run & Checkpoint Resume (`L` LED turns OFF):**
+   - Robot tracks automatically at 333 Hz.
+   - On the Finish Box (or when picked up into the air), `9–10` sensors read black for `>= 280 ms` and motors stop automatically (`L` LED ON).
+   - Placing the robot back on any **checkpoint line** automatically resumes tracking after `0.25 s` using the existing calibration — **no reset or recalibration needed!**
 
 ---
 
 ## PID & Speed Tuning Guide
 
-All tunable parameters live at the top of [`lfr_pid/lfr_pid.ino`](lfr_pid/lfr_pid.ino):
+All key parameters are defined at the top of [`lfr_pid/lfr_pid.ino`](lfr_pid/lfr_pid.ino):
 
 | Parameter | Default | Description |
 |---|---:|---|
-| `INVERT_SENSOR_ORDER` | `true` | Flip to `false` if sensor PCB is mounted the opposite way (robot steers away from line) |
+| `INVERT_SENSOR_ORDER` | `true` | Flip to `false` if sensor PCB is mounted reversed |
 | `BLACK_LINE_ON_WHITE` | `true` | Set `false` for a white line on a black track |
-| `BASE_SPEED` | `115` | Straight-line cruising PWM (increase to `140–175` after tuning) |
-| `MAX_SPEED` | `185` | Max forward PWM cap (safe up to `~215` for 6V N20 on 7V `VM`) |
-| `MIN_SPEED` | `-130` | Max reverse PWM allowed on inner wheel during sharp corners |
-| `SEARCH_SPEED` | `120` | Pivot speed when recovering a lost line / sharp 90° corner |
-| `Kp` | `0.045` | Proportional steering strength (error range `-4500` to `+4500`) |
-| `Ki` | `0.000` | Integral gain (keep `0.0` for most tracks; anti-windup clamped) |
-| `Kd` | `0.350` | Derivative damping (suppresses oscillation / wobble) |
-
-### Quick Tuning Rules
-- **Robot oscillates / wobbles on straights:** Increase `Kd` (`0.35 → 0.50`) or slightly decrease `Kp` (`0.045 → 0.035`).
-- **Robot overshoots sharp curves:** Increase `Kp` (`0.045 → 0.060`), increase `SEARCH_SPEED`, or slightly lower `BASE_SPEED`.
-- **Increasing overall speed:** Raise `BASE_SPEED` in steps of `+15` and raise `Kd` proportionally to maintain crisp cornering.
+| `BASE_SPEED` | `95` | Straight-line cruising speed for technical tracks |
+| `MAX_SPEED` | `175` | Max forward PWM cap (safe up to `~215` for 6V N20 on 7V `VM`) |
+| `MIN_SPEED` | `-135` | Max reverse PWM allowed on inner wheel during PID curves |
+| `TURN_SPEED` | `100` | Low-overshoot pivot speed for 90° / acute / oval turns |
+| `GAP_SPEED` | `95` | Straight coast speed across dashed-line gaps |
+| `Kp` / `Ki` / `Kd` | `0.050` / `0.000` / `0.420` | PID gains tuned for a 3 cm wide black line (`-4500..+4500` error) |
+| `JUNCTION_STEP_MS` | `85` | Forward step (~2.5 cm) to clear a 3 cm 90° corner bar |
+| `ACUTE_CLEAR_MS` | `85` | Extra forward window for clearing thick acute V-wedges |
+| `ALL_BLACK_STOP_MS` | `280` | Continuous all-10-black duration before non-locking stop |
+| `BRAKE_MS` | `35` | Active short-brake after committed pivot |
 
 ---
 
 ## Gallery
 
 ### Track Run (ZAN Tech Track)
-![ZAN Tech LFR navigating acute turns on track](doc/lfr-track-run.jpeg)
+![ZAN Tech LFR on track](doc/lfr-track-run.jpeg)
 
-<!-- Additional build, top-view wiring, and underside sensor-mount photos can be placed in doc/ and linked here -->
+### Prototype Top Layout & Ruler Measurements
+![Prototype top layout and dimensions](doc/prototype-top-dimensions.jpeg)
+
+### Custom 3D-Printable Chassis & Blueprint
+![3D-printable chassis preview](doc/chassis-3d-preview.png)
+
+### Target Competition Track Reference (3rd Ibn Ahmad Al-Biruni Science Fest 2026)
+![Competition track reference](doc/competition-track-reference.jpeg)
 
 ---
 

@@ -1,31 +1,37 @@
 // ============================================================
-// 10-Sensor PID Line Follower Robot (LFR)
+// 10-Sensor Competition PID Line Follower Robot (LFR)
 // Board:        Arduino Nano (ATmega328P)
 // Sensor Array: TechShopBD Digital IR Sensor Array TCRT-10RC
 //               (Rise-Time Mode: LOW -> HIGH with LED ON = HIGH)
 // Motor Driver: Dual TB6612FNG (STBY -> 5V, VCC -> 5V, VM -> 7V)
 // Motors:       2x N20 6V 500RPM
+// Track Spec:   Printed 3 cm black line with:
+//                 - Acute-angle (35-45 deg) V-turns & 90 deg turns
+//                 - '+' cross intersections
+//                 - Dashed / broken line gaps
+//                 - Oval loop (Left-Hand Rule exit) & Diamond Y-split
+//                 - Non-locking Finish Box stop (checkpoint-resume ready!)
 // ============================================================
 
 // -------------------- PIN CONFIGURATION --------------------
 const uint8_t NUM_SENSORS = 10;
 
-// Sensor 1 (Left) -> Sensor 10 (Right)
+// Physical Sensor 1 -> Sensor 10 pin mapping
 const uint8_t sensorPins[NUM_SENSORS] = {
-  A0,  // Sensor 1 (Far Left)
+  A0,  // Sensor 1
   A1,  // Sensor 2
   A2,  // Sensor 3
   A3,  // Sensor 4
-  A4,  // Sensor 5 (Center Left)
-  A5,  // Sensor 6 (Center Right)
+  A4,  // Sensor 5
+  A5,  // Sensor 6
   11,  // Sensor 7
   12,  // Sensor 8
   9,   // Sensor 9
-  10   // Sensor 10 (Far Right)
+  10   // Sensor 10
 };
 
 const uint8_t LED_ON_PIN = 2;   // IR Emitter control pin -> D2
-const uint8_t STATUS_LED = 13;  // Built-in Nano LED (Calibration indicator)
+const uint8_t STATUS_LED = 13;  // Built-in Nano LED (Calibration / All-Black Stop indicator)
 
 // Right Motor (Channel A: AO1, AO2)
 const uint8_t AIN1 = 7;
@@ -38,42 +44,68 @@ const uint8_t BIN2 = 3;
 const uint8_t PWMB = 5;
 
 // -------------------- TUNING PARAMETERS --------------------
-// If the robot turns AWAY from the black line, change this to true:
+// Sensor PCB orientation: true = S10 is Left (idx 0), S1 is Right (idx 9)
 const bool INVERT_SENSOR_ORDER = true;
 
 // Set true for Black Line on White Surface, false for White Line on Black
 const bool BLACK_LINE_ON_WHITE = true;
 
 // Speed settings (0 - 255). Safe range for 6V N20 on 7V VM is up to ~215
-const int BASE_SPEED = 115;       // Straight-line cruising speed (start 100-120, then raise)
-const int MAX_SPEED  = 185;       // Max forward PWM limit (increase up to 215 after tuning)
-const int MIN_SPEED  = -130;      // Max reverse PWM for inner wheel on sharp turns
-const int SEARCH_SPEED = 120;     // Pivot speed when recovering a lost line / 90-deg turn
+const int BASE_SPEED   = 95;      // Controlled competition speed for sharp 90 / acute turns
+const int MAX_SPEED    = 175;     // Max forward PWM limit
+const int MIN_SPEED    = -135;    // Max reverse PWM for inner wheel during PID curves
+const int TURN_SPEED   = 100;     // Crisp, low-overshoot pivot speed for 90 / acute / oval turns
+const int GAP_SPEED    = 95;      // Straight coast speed across dashed-line gaps
 
-// PID Gains (error range: -4500 to +4500)
-float Kp = 0.045;                 // Proportional gain (steering strength)
-float Ki = 0.000;                 // Integral gain (keep 0.0 for most tracks)
-float Kd = 0.350;                 // Derivative gain (damping / stops wobbling)
+// PID Gains (error range: -4500 to +4500, tuned for 3 cm wide black line)
+float Kp = 0.050;                 // Proportional steering strength
+float Ki = 0.000;                 // Integral gain (keep 0.0 for technical tracks)
+float Kd = 0.420;                 // Derivative damping
 
-// Sensor timing & loop rate
-const uint16_t MAX_COUNT = 2000;          // Rise-time poll timeout
-const uint16_t NOISE_FLOOR = 120;         // Ignore normalized values below 120/1000
-const uint16_t CALIBRATION_MS = 4000;     // 4 seconds startup auto-calibration
-const uint16_t LOOP_PERIOD_US = 2500;     // Fixed 400 Hz PID loop for stable Kd
+// Obstacle & Junction Timings (ms)
+const uint16_t CORNER_MEMORY_MS   = 550;  // Outer edge memory for sharp acute V-turns
+const uint16_t JUNCTION_STEP_MS   = 85;   // Forward step (~2.5 cm) to clear 3 cm 90-deg bar
+const uint16_t ACUTE_CLEAR_MS     = 85;   // Extra clear window on fat acute V-wedges
+const uint16_t CROSS_VERIFY_MS    = 50;   // Extra step at T/+ to distinguish T-junction vs '+' cross
+const uint16_t ALL_BLACK_STOP_MS  = 280;  // Continuous ALL-10-BLACK time before stopping
+const uint16_t START_IGNORE_MS    = 3000; // Ignore all-black stop during first 3s (Start Box)
+const uint16_t GAP_STRAIGHT_MS    = 380;  // Drive straight across dashed-line gaps
+const uint16_t TURN_MIN_KICK_MS   = 120;  // Min kick-off when leaving continuing straight line (Oval Exit)
+const uint16_t TURN_TIMEOUT_MS    = 1300; // Safety timeout for committed pivot (covers 150-deg acute turns)
+const uint16_t BRAKE_MS           = 35;   // Active short-brake after turn to stop dead-center
+
+// Sensor acquisition & loop timing
+const uint8_t  OVERSAMPLE     = 4;
+const uint16_t MAX_COUNT      = 1500;
+const uint16_t NOISE_FLOOR    = 150;      // Below 150/1000 treated as pure white
+const uint16_t LINE_TH        = 400;      // Binary black threshold (0..1000)
+const uint16_t CALIBRATION_MS = 5000;     // 5 seconds startup auto-calibration
+const uint16_t LOOP_PERIOD_US = 3000;     // Fixed 333 Hz PID loop
 
 // -------------------- RUNTIME STATE --------------------
 uint16_t sensorRaw[NUM_SENSORS];
 uint16_t sensorMin[NUM_SENSORS];
 uint16_t sensorMax[NUM_SENSORS];
 uint16_t sensorNorm[NUM_SENSORS];
+bool     sensorBin[NUM_SENSORS];
 
-// Cached port registers for fast sensor reading
 uint8_t sensorBitMask[NUM_SENSORS];
 volatile uint8_t *sensorInReg[NUM_SENSORS];
 
 float lastError = 0.0;
 float integral  = 0.0;
-int8_t lastTurnDir = 1;           // -1 = line last seen on Left, +1 = Right
+
+// Locked edge memory for acute V-turns (never overwritten by center PID wobble)
+int8_t cornerMemory = 0;               // -1 = Left edge seen, +1 = Right edge seen, 0 = none
+unsigned long cornerMemoryTime = 0;
+int8_t lastErrorDir = -1;              // Fallback direction (default Left)
+
+// Dashed-line gap tracking
+bool inGap = false;
+unsigned long gapStartMs = 0;
+
+// Start timestamp (to ignore Start Box during first 3s)
+unsigned long runStartMs = 0;
 
 // -------------------- MOTOR FUNCTIONS --------------------
 void setLeftMotor(int speed) {
@@ -115,16 +147,28 @@ void setMotors(int leftSpeed, int rightSpeed) {
   setRightMotor(rightSpeed);
 }
 
+// TB6612FNG active short-brake (kills momentum cleanly)
+void brakeMotors(uint16_t durationMs) {
+  digitalWrite(AIN1, HIGH);
+  digitalWrite(AIN2, HIGH);
+  analogWrite(PWMA, 255);
+  digitalWrite(BIN1, HIGH);
+  digitalWrite(BIN2, HIGH);
+  analogWrite(PWMB, 255);
+  if (durationMs > 0) {
+    delay(durationMs);
+  }
+}
+
 // -------------------- SENSOR FUNCTIONS --------------------
-uint16_t readSingleSensor(uint8_t idx) {
+uint16_t readSingleSample(uint8_t idx) {
   uint8_t pin = sensorPins[idx];
   uint8_t bit = sensorBitMask[idx];
   volatile uint8_t *inReg = sensorInReg[idx];
 
-  // Discharge to 0V, then measure rise time (0 -> 1)
   pinMode(pin, OUTPUT);
   digitalWrite(pin, LOW);
-  delayMicroseconds(50);
+  delayMicroseconds(35);
 
   pinMode(pin, INPUT);
 
@@ -138,14 +182,46 @@ uint16_t readSingleSensor(uint8_t idx) {
   return count;
 }
 
+uint16_t readSensorOversampled(uint8_t idx) {
+  uint16_t total = 0;
+  for (uint8_t s = 0; s < OVERSAMPLE; s++) {
+    total += readSingleSample(idx);
+  }
+  return total;
+}
+
 void readRawSensors() {
   for (uint8_t i = 0; i < NUM_SENSORS; i++) {
     uint8_t targetIdx = INVERT_SENSOR_ORDER ? (NUM_SENSORS - 1 - i) : i;
-    sensorRaw[targetIdx] = readSingleSensor(i);
+    sensorRaw[targetIdx] = readSensorOversampled(i);
   }
 }
 
-// Sweep the robot side-to-side over both black line and white surface for 4s
+void updateNormalizedSensors(uint8_t &activeCount) {
+  readRawSensors();
+  activeCount = 0;
+
+  for (uint8_t i = 0; i < NUM_SENSORS; i++) {
+    long val = map(sensorRaw[i], sensorMin[i], sensorMax[i], 0, 1000);
+    val = constrain(val, 0, 1000);
+
+    if (!BLACK_LINE_ON_WHITE) {
+      val = 1000 - val;
+    }
+
+    if (val < NOISE_FLOOR) {
+      val = 0;
+    }
+
+    sensorNorm[i] = (uint16_t)val;
+    sensorBin[i]  = (val > LINE_TH);
+    if (sensorBin[i]) {
+      activeCount++;
+    }
+  }
+}
+
+// Sweep the robot side-to-side over both 3 cm black line and white surface for 5s
 void calibrateSensors() {
   for (uint8_t i = 0; i < NUM_SENSORS; i++) {
     sensorMin[i] = 65535;
@@ -163,7 +239,6 @@ void calibrateSensors() {
       if (sensorRaw[i] > sensorMax[i]) sensorMax[i] = sensorRaw[i];
     }
 
-    // Fast blink LED during calibration
     if (millis() - lastBlink >= 80) {
       lastBlink = millis();
       ledState = !ledState;
@@ -171,58 +246,120 @@ void calibrateSensors() {
     }
   }
 
-  // Fallback safeguard if a sensor never saw both black and white
+  // Printed-track-friendly safeguard
   for (uint8_t i = 0; i < NUM_SENSORS; i++) {
-    if (sensorMax[i] <= sensorMin[i] + 15) {
-      sensorMin[i] = 15;
-      sensorMax[i] = 100;
+    if (sensorMax[i] <= sensorMin[i] + 12) {
+      if (sensorMin[i] > 400) sensorMin[i] = 40;
+      sensorMax[i] = sensorMin[i] + 100;
     }
   }
 
-  // Solid LED for 1.5s = Calibration done, place robot on line!
+  // Solid LED for 1.5s = Ready, place robot centered on the line
   digitalWrite(STATUS_LED, HIGH);
   delay(1500);
   digitalWrite(STATUS_LED, LOW);
 }
 
-// Returns weighted line position 0..9000 (4500 = dead center)
-// Sets onLine = true if at least one sensor sees the line
-int readLinePosition(bool &onLine, uint8_t &activeCount) {
-  readRawSensors();
+// -------------------- COMMITTED TURN & NON-LOCKING STOP --------------------
+// dir: -1 = Left pivot, +1 = Right pivot
+// leaveOldLine: true when turning off a continuing straight line (e.g. Oval Exit)
+void executeTurn(int8_t dir, bool leaveOldLine) {
+  int leftSpd  = (dir < 0) ? -TURN_SPEED : TURN_SPEED;
+  int rightSpd = (dir < 0) ? TURN_SPEED  : -TURN_SPEED;
 
-  unsigned long weightedSum = 0;
-  unsigned long sum = 0;
-  activeCount = 0;
+  brakeMotors(20);
+  setMotors(leftSpd, rightSpd);
 
-  for (uint8_t i = 0; i < NUM_SENSORS; i++) {
-    long val = map(sensorRaw[i], sensorMin[i], sensorMax[i], 0, 1000);
-    val = constrain(val, 0, 1000);
+  unsigned long tStart = millis();
+  uint8_t activeCount = 0;
 
-    if (!BLACK_LINE_ON_WHITE) {
-      val = 1000 - val;
+  // Phase 1: Ensure center sensors completely leave the old line before re-locking
+  uint16_t minKick = leaveOldLine ? TURN_MIN_KICK_MS : 60;
+  while (millis() - tStart < TURN_TIMEOUT_MS) {
+    updateNormalizedSensors(activeCount);
+    unsigned long elapsed = millis() - tStart;
+    if (elapsed >= minKick && !sensorBin[4] && !sensorBin[5]) {
+      break;
     }
-
-    if (val < NOISE_FLOOR) {
-      val = 0;
-    }
-
-    sensorNorm[i] = (uint16_t)val;
-
-    if (val > 400) {
-      activeCount++;
-    }
-
-    weightedSum += (unsigned long)val * (i * 1000UL);
-    sum += (unsigned long)val;
   }
 
-  if (sum == 0) {
-    onLine = false;
-    return (lastTurnDir < 0) ? 0 : 9000;
+  // Phase 2: Keep pivoting until the center sensors lock onto the target branch
+  while (millis() - tStart < TURN_TIMEOUT_MS) {
+    updateNormalizedSensors(activeCount);
+    if (sensorBin[4] || sensorBin[5]) {
+      break;
+    }
   }
 
-  onLine = true;
-  return (int)(weightedSum / sum);
+  // Phase 3: Active short-brake to stop rotation dead-center on the new line
+  brakeMotors(BRAKE_MS);
+  lastError = 0.0;
+  integral = 0.0;
+  cornerMemory = 0;
+  inGap = false;
+}
+
+// Non-locking All-Black Stop:
+// Stops ONLY while ALL sensors stay continuously black (Finish Box or lifted in air).
+// Automatically resumes immediately (NO recalibration!) when placed back on a checkpoint!
+void waitWhileAllBlack() {
+  brakeMotors(60);
+  setMotors(0, 0);
+  digitalWrite(STATUS_LED, HIGH);
+
+  uint8_t activeCount = 10;
+  // Stay stopped as long as sensors see all-black (Finish Box / air)
+  while (activeCount >= 8) {
+    updateNormalizedSensors(activeCount);
+    delay(15);
+  }
+
+  // Placed back on a white+black track / checkpoint -> brief settle then resume!
+  delay(250);
+  digitalWrite(STATUS_LED, LOW);
+  lastError = 0.0;
+  integral = 0.0;
+  cornerMemory = 0;
+  inGap = false;
+}
+
+// Handles all-black events: '+' Cross vs T-Junction (Oval Entry) vs Finish Box
+void handleAllBlackJunction() {
+  setMotors(BASE_SPEED, BASE_SPEED);
+  unsigned long tStart = millis();
+  uint8_t activeCount = 0;
+  bool exitedAllBlack = false;
+
+  // Monitor how long ALL sensors (9-10) stay continuously black
+  while (millis() - tStart < ALL_BLACK_STOP_MS) {
+    updateNormalizedSensors(activeCount);
+    if (activeCount < 9) {
+      exitedAllBlack = true;
+      break;
+    }
+  }
+
+  // Continuously ALL-BLACK for >= 280 ms (and past Start Box) -> Stop until moved to a line!
+  if (!exitedAllBlack && (millis() - runStartMs > START_IGNORE_MS)) {
+    waitWhileAllBlack();
+    return;
+  }
+
+  // Step forward briefly to distinguish '+' Cross vs Oval-Entry T-Junction
+  unsigned long stepEnd = millis() + CROSS_VERIFY_MS;
+  while (millis() < stepEnd) {
+    updateNormalizedSensors(activeCount);
+  }
+
+  if (activeCount == 0) {
+    // T-Junction (Oval Entry): Left-Hand Rule -> Turn Left!
+    executeTurn(-1, false);
+  } else {
+    // '+' Cross intersection: drive straight across!
+    cornerMemory = 0;
+    inGap = false;
+    lastError = 0.0;
+  }
 }
 
 // -------------------- SETUP & MAIN LOOP --------------------
@@ -230,7 +367,6 @@ void setup() {
   pinMode(STATUS_LED, OUTPUT);
   digitalWrite(STATUS_LED, LOW);
 
-  // Motor pins
   pinMode(AIN1, OUTPUT);
   pinMode(AIN2, OUTPUT);
   pinMode(PWMA, OUTPUT);
@@ -239,70 +375,195 @@ void setup() {
   pinMode(PWMB, OUTPUT);
   setMotors(0, 0);
 
-  // Pre-cache sensor port registers for fast polling
   for (uint8_t i = 0; i < NUM_SENSORS; i++) {
     sensorBitMask[i] = digitalPinToBitMask(sensorPins[i]);
     uint8_t port = digitalPinToPort(sensorPins[i]);
     sensorInReg[i] = portInputRegister(port);
   }
 
-  // Turn IR LEDs ON
   pinMode(LED_ON_PIN, OUTPUT);
   digitalWrite(LED_ON_PIN, HIGH);
   delay(20);
 
-  // Run 4-second auto-calibration before starting
   calibrateSensors();
+  runStartMs = millis();
 }
 
 void loop() {
   unsigned long loopStart = micros();
 
-  bool onLine = false;
   uint8_t activeCount = 0;
-  int position = readLinePosition(onLine, activeCount);
+  updateNormalizedSensors(activeCount);
 
-  if (!onLine) {
-    // Lost line (sharp 90-degree turn or overshoot): pivot toward last known side
-    integral = 0.0;
-    if (lastTurnDir < 0) {
-      setMotors(-SEARCH_SPEED, SEARCH_SPEED);   // Pivot Left
-    } else {
-      setMotors(SEARCH_SPEED, -SEARCH_SPEED);   // Pivot Right
-    }
-  } else if (activeCount >= 8) {
-    // All-black intersection / cross / checkpoint: drive straight across
-    setMotors(BASE_SPEED, BASE_SPEED);
-  } else {
-    // Normal PID line tracking
-    // Center of 10 sensors (0..9000) is 4500
-    float error = (float)(position - 4500);
+  bool farLeft  = sensorBin[0] || sensorBin[1];
+  bool farRight = sensorBin[8] || sensorBin[9];
+  bool center   = sensorBin[4] || sensorBin[5];
 
-    // Remember which side the line is heading toward for sharp turn recovery
-    if (sensorNorm[0] > 500 || sensorNorm[1] > 500) {
-      lastTurnDir = -1;  // Line seen on Far Left
-    } else if (sensorNorm[8] > 500 || sensorNorm[9] > 500) {
-      lastTurnDir = 1;   // Line seen on Far Right
-    } else if (error < -1200) {
-      lastTurnDir = -1;
-    } else if (error > 1200) {
-      lastTurnDir = 1;
-    }
+  uint8_t leftHalfCount  = sensorBin[0] + sensorBin[1] + sensorBin[2] + sensorBin[3] + sensorBin[4];
+  uint8_t rightHalfCount = sensorBin[5] + sensorBin[6] + sensorBin[7] + sensorBin[8] + sensorBin[9];
 
-    // PID calculation
-    integral = constrain(integral + error, -10000.0f, 10000.0f);
-    float derivative = error - lastError;
-    lastError = error;
-
-    float correction = (Kp * error) + (Ki * integral) + (Kd * derivative);
-
-    int leftSpeed  = constrain((int)(BASE_SPEED + correction), MIN_SPEED, MAX_SPEED);
-    int rightSpeed = constrain((int)(BASE_SPEED - correction), MIN_SPEED, MAX_SPEED);
-
-    setMotors(leftSpeed, rightSpeed);
+  // Clear expired acute-corner memory
+  if (cornerMemory != 0 && (millis() - cornerMemoryTime > CORNER_MEMORY_MS)) {
+    cornerMemory = 0;
   }
 
-  // Maintain fixed loop timing (~400 Hz) so Kd stays consistent
+  // ---- 1. ALL-BLACK: '+' Cross, Oval-Entry T-Junction, or Finish Box / Lifted ----
+  if (activeCount >= 9 || (farLeft && farRight && center)) {
+    handleAllBlackJunction();
+    return;
+  }
+
+  // ---- 2. WIDE LEFT BRANCH (90-deg Left, Acute Left V-turn, OR Oval-Exit Left-T) ----
+  // Left-Hand Rule: ALWAYS take a confirmed Left branch!
+  if (farLeft && leftHalfCount >= 4 && !farRight) {
+    setMotors(BASE_SPEED, BASE_SPEED);
+    unsigned long tStep = millis();
+    bool sawRightToo = false;
+
+    // Step ~2.5 cm to clear 3 cm bar & verify it isn't a skewed '+' cross
+    while (millis() - tStep < JUNCTION_STEP_MS) {
+      updateNormalizedSensors(activeCount);
+      if (sensorBin[8] || sensorBin[9]) {
+        sawRightToo = true;
+      }
+      if (activeCount == 0) {
+        break;  // Cleared corner vertex early -> turn immediately!
+      }
+    }
+
+    if (sawRightToo) {
+      handleAllBlackJunction();
+    } else {
+      bool straightStillThere = (sensorBin[4] || sensorBin[5]);
+      executeTurn(-1, straightStillThere);
+    }
+    return;
+  }
+
+  // ---- 3. WIDE RIGHT BRANCH (90-deg Right OR Acute Right V-turn) ----
+  if (farRight && rightHalfCount >= 4 && !farLeft) {
+    setMotors(BASE_SPEED, BASE_SPEED);
+    unsigned long tStep = millis();
+    bool sawLeftToo = false;
+
+    // Step ~2.5 cm to clear the 3 cm horizontal bar of a 90-deg corner
+    while (millis() - tStep < JUNCTION_STEP_MS) {
+      updateNormalizedSensors(activeCount);
+      if (sensorBin[0] || sensorBin[1]) {
+        sawLeftToo = true;
+      }
+      if (activeCount == 0) {
+        break;  // Cleared corner early -> turn right immediately!
+      }
+    }
+
+    if (sawLeftToo) {
+      handleAllBlackJunction();
+      return;
+    }
+
+    // If center cleared -> pure 90-deg or acute Right corner -> Turn Right!
+    if (!sensorBin[4] && !sensorBin[5]) {
+      executeTurn(1, false);
+      return;
+    }
+
+    // If still on a fat acute V-wedge, step up to ACUTE_CLEAR_MS more to see if tip ends
+    unsigned long tExtra = millis();
+    while (millis() - tExtra < ACUTE_CLEAR_MS) {
+      updateNormalizedSensors(activeCount);
+      if (activeCount == 0 || (!sensorBin[4] && !sensorBin[5])) {
+        executeTurn(1, false);
+        return;
+      }
+    }
+
+    // Straight path genuinely continues (Right-T) -> keep straight, remember right
+    cornerMemory = 1;
+    cornerMemoryTime = millis();
+    return;
+  }
+
+  // ---- 4. ALL WHITE (Line Lost: Acute V-Turn Vertex OR Dashed-Line Gap) ----
+  // NEVER stops here! Either pivots into remembered corner or drives straight across gap.
+  if (activeCount == 0) {
+    if (cornerMemory != 0) {
+      executeTurn(cornerMemory, false);
+      return;
+    }
+
+    // No outer edge was seen -> DASHED LINE GAP: drive straight smoothly!
+    if (!inGap) {
+      inGap = true;
+      gapStartMs = millis();
+      integral = 0.0;
+    }
+
+    if (millis() - gapStartMs < GAP_STRAIGHT_MS) {
+      setMotors(GAP_SPEED, GAP_SPEED);
+    } else {
+      // Fallback search if genuinely drifted off track
+      executeTurn(lastErrorDir, false);
+    }
+    return;
+  }
+
+  inGap = false;
+
+  // ---- 5. LOCK OUTER EDGE FOR SHARP ACUTE (35-45 deg) V-TURNS ----
+  // Once locked on one side, don't let opposite noise overwrite within first 200 ms!
+  bool memoryFreshLock = (cornerMemory != 0 && (millis() - cornerMemoryTime < 200));
+  if (!memoryFreshLock) {
+    if (farLeft && !farRight) {
+      cornerMemory = -1;
+      cornerMemoryTime = millis();
+    } else if (farRight && !farLeft) {
+      cornerMemory = 1;
+      cornerMemoryTime = millis();
+    }
+  }
+
+  // ---- 6. DIAMOND Y-SPLIT HANDLER ----
+  bool leftHasLine  = sensorBin[0] || sensorBin[1] || sensorBin[2] || sensorBin[3];
+  bool rightHasLine = sensorBin[6] || sensorBin[7] || sensorBin[8] || sensorBin[9];
+  bool isYSplit     = (!center && leftHasLine && rightHasLine);
+
+  unsigned long weightedSum = 0;
+  unsigned long sum = 0;
+  uint8_t maxIdx = isYSplit ? 5 : NUM_SENSORS;
+
+  for (uint8_t i = 0; i < maxIdx; i++) {
+    weightedSum += (unsigned long)sensorNorm[i] * (i * 1000UL);
+    sum += (unsigned long)sensorNorm[i];
+  }
+
+  if (sum == 0) {
+    setMotors(BASE_SPEED, BASE_SPEED);
+    return;
+  }
+
+  int position = (int)(weightedSum / sum);
+  float error = (float)(position - 4500);
+
+  if (error < -600) {
+    lastErrorDir = -1;
+  } else if (error > 600) {
+    lastErrorDir = 1;
+  }
+
+  // ---- 7. STANDARD PID CONTROL ----
+  integral = constrain(integral + error, -10000.0f, 10000.0f);
+  float derivative = error - lastError;
+  lastError = error;
+
+  float correction = (Kp * error) + (Ki * integral) + (Kd * derivative);
+
+  int leftSpeed  = constrain((int)(BASE_SPEED + correction), MIN_SPEED, MAX_SPEED);
+  int rightSpeed = constrain((int)(BASE_SPEED - correction), MIN_SPEED, MAX_SPEED);
+
+  setMotors(leftSpeed, rightSpeed);
+
+  // Maintain fixed loop timing (~333 Hz)
   while (micros() - loopStart < LOOP_PERIOD_US) {
     // wait
   }

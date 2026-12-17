@@ -25,7 +25,7 @@ const uint8_t sensorPins[NUM_SENSORS] = {
 
 const uint8_t LED_ON_PIN = 2;        // Sensor LED ON pin -> D2
 const uint16_t MAX_COUNT = 4000;     // Max poll count (timeout)
-const uint16_t THRESHOLD = 80;       // Visual preview threshold (> = Black '#')
+const uint16_t THRESHOLD = 30;       // Visual preview threshold (> = Black '#')
 
 uint16_t sensorValues[NUM_SENSORS];
 
